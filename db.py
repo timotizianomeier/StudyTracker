@@ -1,17 +1,23 @@
 """SQLite persistence for Pomodoro sessions."""
 
-import sqlite3
+import json
 import os
+import sqlite3
+import threading
 from datetime import datetime, timedelta
 
 DB_PATH = os.path.expanduser("~/.pomodoro_tracker.db")
+
+# Sessions that could not be written to the DB, one JSON object per line.
+PENDING_PATH = os.path.expanduser("~/.pomodoro_tracker_pending.jsonl")
+_pending_lock = threading.Lock()
 
 # Sentinel passed to filter functions to show only sessions with no term set.
 UNTAGGED = ""
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -40,6 +46,21 @@ def init_db() -> None:
                 term       TEXT
             )
         """)
+        # Migrate sessions tables created before start_time or term existed.
+        # The alembic revisions make the same changes and skip existing columns,
+        # so either can run first.
+        session_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
+        if "start_time" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN start_time TEXT")
+        if "term" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN term TEXT")
+        # Approximate missing start times as end time minus duration.
+        conn.execute("""
+            UPDATE sessions
+            SET start_time = strftime('%Y-%m-%dT%H:%M:%S', timestamp,
+                                      '-' || duration || ' minutes')
+            WHERE start_time IS NULL
+        """)
         # Per-day schedule-goal bookkeeping: the reasons given for missing the
         # morning start / evening cutoff goals, and whether the morning greeting
         # has already been shown for a given day.
@@ -65,8 +86,10 @@ def save_session(
     reason: str | None,
     start_time: datetime | None = None,
     term: str | None = None,
+    end_time: datetime | None = None,
 ) -> None:
-    end_time = datetime.now()
+    if end_time is None:
+        end_time = datetime.now()
     if start_time is None:
         start_time = end_time - timedelta(minutes=duration)
     with _connect() as conn:
@@ -85,6 +108,63 @@ def save_session(
                 term or None,
             ),
         )
+
+
+def queue_pending_session(record: dict) -> None:
+    """Keep a session that could not be saved, for flush_pending_sessions().
+
+    ``record`` holds save_session()'s arguments, with datetimes as ISO strings,
+    plus optional ``late_reason`` and ``late_date`` for the over-cutoff log.
+    """
+    with _pending_lock:
+        with open(PENDING_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+
+
+def flush_pending_sessions() -> int:
+    """Save queued sessions and return how many were written.
+
+    Unreadable lines stay in the file.  If the DB fails, the error propagates
+    and the remaining records stay queued.
+    """
+    with _pending_lock:
+        if not os.path.exists(PENDING_PATH):
+            return 0
+        with open(PENDING_PATH, encoding="utf-8") as f:
+            lines = [line for line in f.read().splitlines() if line.strip()]
+        saved = 0
+        kept: list[str] = []
+        for line in lines:
+            try:
+                record = json.loads(line)
+                late_reason = record.pop("late_reason", None)
+                late_date = record.pop("late_date", None)
+                end_time = datetime.fromisoformat(record.pop("end_time"))
+                start = record.pop("start_time", None)
+                start_time = datetime.fromisoformat(start) if start else None
+            except (ValueError, KeyError, TypeError, AttributeError):
+                kept.append(line)
+                continue
+            # The timestamp check avoids duplicates if an earlier flush wrote
+            # the row but stopped before the file was cleaned up.
+            with _connect() as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM sessions WHERE timestamp = ?",
+                    (end_time.isoformat(),),
+                ).fetchone()
+            if not exists:
+                save_session(**record, start_time=start_time, end_time=end_time)
+                saved += 1
+            if late_reason:
+                mark_over_cutoff(late_date or end_time.date().isoformat(), late_reason)
+        if kept:
+            tmp = PENDING_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(kept) + "\n")
+            os.replace(tmp, PENDING_PATH)
+        else:
+            os.remove(PENDING_PATH)
+        return saved
 
 
 def get_all_terms() -> list[str]:

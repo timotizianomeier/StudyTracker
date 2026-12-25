@@ -157,14 +157,31 @@ def _center_window(root: tk.Tk, y_bias: float = 0.30) -> None:
     root.deiconify()
 
 
+def _activate_app() -> None:
+    """Make this process a regular foreground app.
+
+    Needed when it inherits LSUIElement from an app bundle.  Call it only after
+    tk.Tk() exists: Tk must create the shared NSApplication itself, and
+    AppKit.NSApp is None until then.
+    """
+    try:
+        from AppKit import NSApplication
+        app = NSApplication.sharedApplication()
+        app.setActivationPolicy_(0)  # NSApplicationActivationPolicyRegular
+        app.activateIgnoringOtherApps_(True)
+    except Exception:
+        import app_log
+        app_log.get_logger("forms").exception("Could not activate window process")
+
+
 def _bring_to_front(root: tk.Tk) -> None:
     """Raise and focus the window once it is rendered.
 
-    NSApp activation policy is handled by _open_window() in main.py before
-    any tkinter function is called.  This helper only needs to lift the window
-    and steal keyboard focus — done twice (immediately + after 100 ms) so it
-    works regardless of how long the initial widget build takes.
+    Activates the process, then lifts the window and takes keyboard focus —
+    done twice (immediately + after 100 ms) so it works regardless of how long
+    the initial widget build takes.
     """
+    _activate_app()
     _center_window(root)
 
     def _raise() -> None:

@@ -13,18 +13,36 @@ import threading
 import time
 from datetime import datetime
 
+if __name__ == "__main__" and len(sys.argv) >= 2 and sys.argv[1] == "--window":
+    if not getattr(sys, "frozen", False):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import window_runner
+    window_runner.run_from_args(sys.argv[2:])
+    sys.exit(0)
+
 import rumps
 
+import app_log
 import db
+
+_log = app_log.get_logger("main")
 
 # ─── Subprocess window helpers ────────────────────────────────────────────────
 # tkinter cannot run inside the rumps process: the Cocoa NSRunLoop (rumps) and
 # the Tk event loop both require exclusive use of the main thread, so calling
 # mainloop() from a rumps callback deadlocks.  Every window is therefore
-# opened in a fresh subprocess via window_runner.py, which has no NSRunLoop
-# and is free to run tkinter normally.
+# opened in a fresh subprocess via `--window`, which skips rumps and runs
+# tkinter normally in both dev mode and frozen PyInstaller bundles.
 
-_RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "window_runner.py")
+_RESULT_PREFIX = "__STUDYTRACKER_JSON__:"
+
+
+def _window_cmd(window_type: str, *args) -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--window", window_type] + [str(a) for a in args]
+    return [sys.executable, os.path.abspath(__file__), "--window", window_type] + [
+        str(a) for a in args
+    ]
 
 
 def _run_window(
@@ -40,22 +58,32 @@ def _run_window(
     killed just because the user stepped away; hitting the timeout kills the
     window and returns None, indistinguishable from the user cancelling it.
     """
-    cmd = [sys.executable, _RUNNER, window_type] + [str(a) for a in args]
+    cmd = _window_cmd(window_type, *args)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        out = proc.stdout.strip()
-        return json.loads(out) if out else None
+        if proc.returncode != 0:
+            _log.error(
+                "Window %r exited with code %s: %s",
+                window_type,
+                proc.returncode,
+                proc.stderr.strip(),
+            )
+        for line in reversed(proc.stdout.splitlines()):
+            if line.startswith(_RESULT_PREFIX):
+                return json.loads(line[len(_RESULT_PREFIX):])
+        return None
     except Exception:
+        _log.exception("Failed running window %r", window_type)
         return None
 
 
 def _launch_window(window_type: str, *args) -> None:
     """Open a window in a subprocess without waiting (fire-and-forget)."""
-    cmd = [sys.executable, _RUNNER, window_type] + [str(a) for a in args]
+    cmd = _window_cmd(window_type, *args)
     try:
         subprocess.Popen(cmd)
     except Exception:
-        pass
+        _log.exception("Failed launching window %r", window_type)
 
 
 # ─── App ──────────────────────────────────────────────────────────────────────
@@ -132,6 +160,9 @@ class PomodoroApp(rumps.App):
         self._config_item["schedule"] = rumps.MenuItem(
             "🎯  Schedule Goals…", callback=self._configure_schedule
         )
+        self._config_item["open_log"] = rumps.MenuItem(
+            "📄  Open Log File", callback=self._open_log_file
+        )
 
         self.menu = [
             self._status_item,
@@ -157,6 +188,7 @@ class PomodoroApp(rumps.App):
         self._tick.start()
 
         db.init_db()
+        self._flush_pending_sessions()
         self._setup_screen_lock_detection()
         self._setup_app_blocker_observers()
         self._install_shutdown_guard()
@@ -309,20 +341,63 @@ class PomodoroApp(rumps.App):
         )
         if not result:
             return
-        db.save_session(
-            duration,
-            result["focus"],
-            result.get("topic"),
-            result["distracted"],
-            result.get("reason"),
-            start_time=session_start,
-            term=result.get("term"),
-        )
-        if late_cutoff and result.get("late_reason"):
+        late_reason = result.get("late_reason") if late_cutoff else None
+        saved_at = datetime.now()
+        session = {
+            "duration": duration,
+            "focus": result["focus"],
+            "topic": result.get("topic"),
+            "distracted": result["distracted"],
+            "reason": result.get("reason"),
+            "term": result.get("term"),
+        }
+        try:
+            db.save_session(**session, start_time=session_start, end_time=saved_at)
+        except Exception:
+            _log.exception("Failed to save session")
+            self._queue_failed_session({
+                **session,
+                "start_time": session_start.isoformat() if session_start else None,
+                "end_time": saved_at.isoformat(),
+                "late_reason": late_reason,
+                "late_date": end_dt.date().isoformat(),
+            })
+            return
+        if late_reason:
             try:
-                db.mark_over_cutoff(end_dt.date().isoformat(), result["late_reason"])
+                db.mark_over_cutoff(end_dt.date().isoformat(), late_reason)
             except Exception:
-                pass
+                _log.exception("Failed to save over-cutoff reason")
+        self._flush_pending_sessions()
+
+    def _queue_failed_session(self, record: dict) -> None:
+        """Keep an unsaved session on disk for a later retry and tell the user."""
+        try:
+            db.queue_pending_session(record)
+            message = ("Your answers are kept and will be saved after your next "
+                       "session or when the app restarts.")
+        except Exception:
+            # Last resort: the log is the only place left to recover it from.
+            _log.exception("Failed to queue session: %s", json.dumps(record))
+            message = "Check Configuration → Open Log File for details."
+        try:
+            rumps.notification(
+                title="🍅 Pomodoro Tracker",
+                subtitle="Could not save session",
+                message=message,
+                sound=False,
+            )
+        except Exception:
+            pass
+
+    def _flush_pending_sessions(self) -> None:
+        """Retry sessions that an earlier save could not write."""
+        try:
+            count = db.flush_pending_sessions()
+            if count:
+                _log.info("Saved %d pending session(s)", count)
+        except Exception:
+            _log.exception("Failed to save pending sessions")
 
     # ── Notification ──────────────────────────────────────────────────────────
 
@@ -642,6 +717,13 @@ class PomodoroApp(rumps.App):
         threading.Thread(
             target=lambda: _run_window("schedule_settings"), daemon=True
         ).start()
+
+    def _open_log_file(self, _: rumps.MenuItem) -> None:
+        try:
+            path = app_log.ensure_log_file()
+            subprocess.Popen(["open", path])
+        except Exception:
+            _log.exception("Failed to open log file")
 
     def _toggle_clock(self, _: rumps.MenuItem) -> None:
         self.show_clock = not self.show_clock

@@ -17,8 +17,15 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _has_column(name: str) -> bool:
+    # The app's init_db() may already have added the column.
+    rows = op.get_bind().execute(sa.text("PRAGMA table_info(sessions)"))
+    return any(row[1] == name for row in rows)
+
+
 def upgrade() -> None:
-    op.execute("ALTER TABLE sessions ADD COLUMN term TEXT")
+    if not _has_column("term"):
+        op.execute("ALTER TABLE sessions ADD COLUMN term TEXT")
 
 
 def downgrade() -> None:
