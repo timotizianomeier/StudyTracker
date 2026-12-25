@@ -168,11 +168,11 @@ class PomodoroApp(rumps.App):
         self._app_warning_showing: bool = False
         self._app_blocker_observers: list = []
         self._allow_quit: bool = False   # set by the Quit menu item
-        # Finished sessions still being scored or saved; the main thread adds,
-        # the form's thread removes.
-        self._open_session_forms: set[object] = set()
-        # (new bundle, installed bundle) of a verified update waiting to install.
-        self._ready_update: tuple[str, str] | None = None
+        # Background work an update must not interrupt; see _run_in_background.
+        self._pending_work: set[object] = set()
+        # (new bundle, installed bundle, release info) of a verified update
+        # waiting to install.
+        self._ready_update: tuple[str, str, dict] | None = None
         self._update_check_running: bool = False
 
         # Screen-lock state
@@ -394,14 +394,25 @@ class PomodoroApp(rumps.App):
         self, duration: int, session_start, distractions: list[str]
     ) -> None:
         """Run the session form on its own thread.  Call on the main thread."""
+        self._run_in_background(
+            lambda: self._run_session_form(duration, session_start, distractions)
+        )
+
+    def _run_in_background(self, work) -> None:
+        """Run ``work`` on a thread and hold back updates until it returns.
+
+        Call on the main thread.  Use it for anything that opens a window and
+        then handles the answer: between two windows, or before the answer is
+        queued or saved, no window is open for _is_busy() to see.
+        """
         token = object()
-        self._open_session_forms.add(token)
+        self._pending_work.add(token)
 
         def _run() -> None:
             try:
-                self._run_session_form(duration, session_start, distractions)
+                work()
             finally:
-                self._open_session_forms.discard(token)
+                self._pending_work.discard(token)
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -579,7 +590,7 @@ class PomodoroApp(rumps.App):
             result = _run_window("screen_lock_dialog", elapsed)
             self._unlock_result_queue.put((result, elapsed))
 
-        threading.Thread(target=_ask, daemon=True).start()
+        self._run_in_background(_ask)
 
     # ── Menu state helpers ────────────────────────────────────────────────────
 
@@ -617,7 +628,7 @@ class PomodoroApp(rumps.App):
             # or triggers a spurious late-start prompt.
             self._run_morning_routine()
             self._start_queue.put(result)
-        threading.Thread(target=_run, daemon=True).start()
+        self._run_in_background(_run)
 
     def _run_morning_routine(self) -> None:
         """On the first session start of a new day: play back the previous
@@ -654,7 +665,7 @@ class PomodoroApp(rumps.App):
             result = _run_window("distraction_input")
             if result:
                 self._distractions.append(result)
-        threading.Thread(target=_run, daemon=True).start()
+        self._run_in_background(_run)
 
     def _pause_session(self, _: rumps.MenuItem) -> None:
         if not self.is_running:
@@ -731,10 +742,12 @@ class PomodoroApp(rumps.App):
     # ── Updates ───────────────────────────────────────────────────────────────
 
     def _is_busy(self) -> bool:
-        """True while quitting could lose a session.  Call on the main thread."""
-        if (self.is_running
+        """True while quitting could lose user input.  Call on the main thread."""
+        # _pending_work goes before the queues: work queues its result first and
+        # only then drops out of _pending_work.
+        if (self._pending_work
+                or self.is_running
                 or self._defer_until_unlock
-                or self._open_session_forms
                 or not self._start_queue.empty()
                 or not self._done_queue.empty()
                 or (self._timer_thread is not None and self._timer_thread.is_alive())):
@@ -798,7 +811,7 @@ class PomodoroApp(rumps.App):
                 return
 
             can_install = (
-                updater.can_auto_install()
+                updater.can_auto_install(info["version"])
                 and bool(info.get("asset_url"))
                 and bool(info.get("signature_url"))
             )
@@ -840,14 +853,16 @@ class PomodoroApp(rumps.App):
             )
             subprocess.Popen(["open", info["html_url"]])
             return
-        self._ready_update = (new_app, target_app)
+        self._ready_update = (new_app, target_app, info)
 
     def _install_ready_update(self) -> None:
         """Hand a downloaded update to the helper and quit.  Main thread only."""
-        new_app, target_app = self._ready_update
+        new_app, target_app, info = self._ready_update
         self._ready_update = None
         try:
-            updater.launch_replace_and_relaunch(new_app, target_app, os.getpid())
+            updater.launch_replace_and_relaunch(
+                new_app, target_app, os.getpid(), info["version"], info["html_url"]
+            )
         except Exception:
             _log.exception("Failed to start the update helper")
             updater.discard_prepared(new_app)
@@ -961,13 +976,11 @@ class PomodoroApp(rumps.App):
             result = _run_window("app_blocker_settings")
             if result is not None:
                 _cfg.save_app_blocking_settings(result["enabled"], result["apps"])
-        threading.Thread(target=_run, daemon=True).start()
+        self._run_in_background(_run)
 
     def _configure_schedule(self, _: rumps.MenuItem) -> None:
         # The window persists the new goals itself via config.save_schedule_goals.
-        threading.Thread(
-            target=lambda: _run_window("schedule_settings"), daemon=True
-        ).start()
+        self._run_in_background(lambda: _run_window("schedule_settings"))
 
     def _open_log_file(self, _: rumps.MenuItem) -> None:
         try:
@@ -1005,7 +1018,7 @@ class PomodoroApp(rumps.App):
             result = _run_window("configure", self.session_minutes)
             if result is not None:
                 self.session_minutes = result
-        threading.Thread(target=_run, daemon=True).start()
+        self._run_in_background(_run)
 
     def _view_insights(self, _: rumps.MenuItem) -> None:
         _launch_window("insights")

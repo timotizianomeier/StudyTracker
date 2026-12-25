@@ -7,6 +7,8 @@ import tempfile
 CONFIG_PATH = os.path.expanduser("~/.pomodoro_tracker_config.json")
 # Kept apart from the settings so the background check never rewrites them.
 UPDATE_CHECK_PATH = os.path.expanduser("~/.pomodoro_tracker_update_check")
+# Written by the update helper: the version it could not install.
+UPDATE_FAILED_PATH = os.path.expanduser("~/.pomodoro_tracker_update_failed")
 
 # Daily schedule goals: start work before START_BY, wrap up by END_BY.
 DEFAULT_START_BY = "09:00"
@@ -109,3 +111,12 @@ def get_last_update_check() -> float:
 
 def set_last_update_check(ts: float) -> None:
     _write_atomic(UPDATE_CHECK_PATH, f"{ts}\n")
+
+
+def get_failed_update_version() -> str | None:
+    """Return the version whose one-click install last failed, if any."""
+    try:
+        with open(UPDATE_FAILED_PATH, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except (OSError, ValueError):
+        return None

@@ -21,6 +21,8 @@ StudyTracker checks for new versions once a day, but not during a session. You c
 
 If the release is signed for one-click updates, StudyTracker downloads it, waits until no session is running and its windows are closed, then restarts. Otherwise it opens the download page.
 
+macOS may stop StudyTracker from replacing itself. If that happens, your current version reopens along with the download page. To allow one-click updates, turn on **StudyTracker** in **System Settings → Privacy & Security → App Management**.
+
 > **After an update,** macOS asks again whether StudyTracker may control the apps it blocks, because the app is not signed with a paid Apple Developer account. Click **Allow** for each app.
 
 ---
@@ -113,6 +115,7 @@ The app blocker keeps distracting apps off your screen during focus sessions.
    ```bash
    packaging/sign_release.sh v1.1.0
    ```
+   The script first checks that every file was built by the release workflow from the commit your **local** tag points to, so run it in the clone where you created the tag. If that check fails, do not publish the release.
 
 Users are offered the update on their next daily check or via **`🔄 Check for Updates…`**.
 
@@ -174,6 +177,6 @@ StudyTracker/
 All user data stays locally on your Mac:
 - **Database**: `~/.pomodoro_tracker.db` (created and migrated automatically on launch)
 - **Settings**: `~/.pomodoro_tracker_config.json` (blocked apps, schedule goals)
-- **Last update check**: `~/.pomodoro_tracker_update_check`
+- **Update state**: `~/.pomodoro_tracker_update_check` (last check) and `~/.pomodoro_tracker_update_failed` (version that could not be installed)
 - **Pending session queue**: `~/.pomodoro_tracker_pending.jsonl` (only used if a DB write temporarily fails)
 - **Logs**: `~/Library/Logs/StudyTracker/app.log`

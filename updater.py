@@ -53,9 +53,15 @@ def current_app_bundle() -> str | None:
     return None
 
 
-def can_auto_install() -> bool:
-    """True when updates can be verified and the running ``.app`` can be replaced."""
+def can_auto_install(new_version: str) -> bool:
+    """True when ``new_version`` can be verified and can replace the running app.
+
+    macOS App Management may still refuse the swap, which cannot be checked up
+    front.  A version that failed once is therefore not offered again.
+    """
     if not version.UPDATE_PUBLIC_KEY.strip():
+        return False
+    if config.get_failed_update_version() == new_version:
         return False
     bundle = current_app_bundle()
     if not bundle:
@@ -213,6 +219,9 @@ _INSTALL_SCRIPT = r"""
 PARENT_PID="$1"
 NEW_APP="$2"
 TARGET_APP="$3"
+NEW_VERSION="$4"
+RELEASE_URL="$5"
+FAILED_FILE="$6"
 BACKUP_APP="${TARGET_APP}.bak"
 INCOMING_APP="${TARGET_APP}.new"
 
@@ -220,8 +229,11 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [update helper] $*"; }
 
 fail() {
     log "Update failed: $*"
+    # Makes the app offer the download page for this version from now on.
+    printf '%s\n' "$NEW_VERSION" > "$FAILED_FILE"
     open "$TARGET_APP"
-    osascript -e 'display alert "StudyTracker could not be updated" message "See Configuration → Open Log File for details."' >/dev/null
+    open "$RELEASE_URL"
+    osascript -e 'display alert "StudyTracker could not update itself" message "Please install the new version from the download page that just opened.\n\nmacOS may have blocked the update. To allow one-click updates in future, turn on StudyTracker in System Settings → Privacy & Security → App Management."' >/dev/null
     exit 1
 }
 
@@ -270,14 +282,15 @@ def clean_leftovers() -> None:
 
 
 def launch_replace_and_relaunch(
-    new_app: str, target_app: str, parent_pid: int
+    new_app: str, target_app: str, parent_pid: int, new_version: str, release_url: str
 ) -> None:
     """Start a detached helper that swaps ``target_app`` once we have quit."""
     _remove_swap_leftovers(target_app)
     with open(app_log.ensure_log_file(), "ab") as log_file:
         subprocess.Popen(
             ["/bin/sh", "-c", _INSTALL_SCRIPT, "studytracker-updater",
-             str(parent_pid), new_app, target_app],
+             str(parent_pid), new_app, target_app, new_version, release_url,
+             config.UPDATE_FAILED_PATH],
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=log_file,
