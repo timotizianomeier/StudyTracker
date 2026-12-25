@@ -6,11 +6,15 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta
 
+import app_log
+
 DB_PATH = os.path.expanduser("~/.pomodoro_tracker.db")
 
 # Sessions that could not be written to the DB, one JSON object per line.
 PENDING_PATH = os.path.expanduser("~/.pomodoro_tracker_pending.jsonl")
 _pending_lock = threading.Lock()
+
+_log = app_log.get_logger("db")
 
 # Sentinel passed to filter functions to show only sessions with no term set.
 UNTAGGED = ""
@@ -54,13 +58,17 @@ def init_db() -> None:
             conn.execute("ALTER TABLE sessions ADD COLUMN start_time TEXT")
         if "term" not in session_cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN term TEXT")
-        # Approximate missing start times as end time minus duration.
-        conn.execute("""
-            UPDATE sessions
-            SET start_time = strftime('%Y-%m-%dT%H:%M:%S', timestamp,
-                                      '-' || duration || ' minutes')
-            WHERE start_time IS NULL
-        """)
+        # Approximate missing start times as end time minus duration.  Check
+        # first: an UPDATE takes the write lock even when it matches no rows.
+        if conn.execute(
+            "SELECT 1 FROM sessions WHERE start_time IS NULL LIMIT 1"
+        ).fetchone():
+            conn.execute("""
+                UPDATE sessions
+                SET start_time = strftime('%Y-%m-%dT%H:%M:%S', timestamp,
+                                          '-' || duration || ' minutes')
+                WHERE start_time IS NULL
+            """)
         # Per-day schedule-goal bookkeeping: the reasons given for missing the
         # morning start / evening cutoff goals, and whether the morning greeting
         # has already been shown for a given day.
@@ -117,49 +125,67 @@ def queue_pending_session(record: dict) -> None:
     plus optional ``late_reason`` and ``late_date`` for the over-cutoff log.
     """
     with _pending_lock:
-        with open(PENDING_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+        with open(PENDING_PATH, "ab+") as f:
+            # An interrupted write can leave a partial last line; start a new
+            # one so this record stays readable.
+            prefix = b""
+            if f.seek(0, os.SEEK_END) > 0:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    prefix = b"\n"
+            f.write(prefix + json.dumps(record).encode("utf-8") + b"\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+
+def _save_pending_record(record: dict) -> bool:
+    """Write one queued record.  Returns False if its session was already saved."""
+    late_reason = record.pop("late_reason", None)
+    late_date = record.pop("late_date", None)
+    end_time = datetime.fromisoformat(record.pop("end_time"))
+    start = record.pop("start_time", None)
+    start_time = datetime.fromisoformat(start) if start else None
+    # The timestamp check avoids duplicates if an earlier flush wrote the row
+    # but stopped before the file was cleaned up.
+    with _connect() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sessions WHERE timestamp = ?", (end_time.isoformat(),)
+        ).fetchone()
+    if not exists:
+        save_session(**record, start_time=start_time, end_time=end_time)
+    if late_reason:
+        # A reason already stored for that day was entered later; keep it.
+        late_date = late_date or end_time.date().isoformat()
+        if not has_over_cutoff_reason(late_date):
+            mark_over_cutoff(late_date, late_reason)
+    return not exists
 
 
 def flush_pending_sessions() -> int:
     """Save queued sessions and return how many were written.
 
-    Unreadable lines stay in the file.  If the DB fails, the error propagates
-    and the remaining records stay queued.
+    Unreadable or invalid records stay in the file and do not block the others.
+    If the DB fails, the error propagates and all records stay queued.
     """
     with _pending_lock:
         if not os.path.exists(PENDING_PATH):
             return 0
-        with open(PENDING_PATH, encoding="utf-8") as f:
+        with open(PENDING_PATH, encoding="utf-8", errors="surrogateescape") as f:
             lines = [line for line in f.read().splitlines() if line.strip()]
         saved = 0
         kept: list[str] = []
         for line in lines:
             try:
-                record = json.loads(line)
-                late_reason = record.pop("late_reason", None)
-                late_date = record.pop("late_date", None)
-                end_time = datetime.fromisoformat(record.pop("end_time"))
-                start = record.pop("start_time", None)
-                start_time = datetime.fromisoformat(start) if start else None
-            except (ValueError, KeyError, TypeError, AttributeError):
+                saved += _save_pending_record(json.loads(line))
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError,
+                    sqlite3.IntegrityError, sqlite3.InterfaceError,
+                    sqlite3.ProgrammingError) as exc:
+                _log.warning("Skipped invalid pending session in %s: %r",
+                             PENDING_PATH, exc)
                 kept.append(line)
-                continue
-            # The timestamp check avoids duplicates if an earlier flush wrote
-            # the row but stopped before the file was cleaned up.
-            with _connect() as conn:
-                exists = conn.execute(
-                    "SELECT 1 FROM sessions WHERE timestamp = ?",
-                    (end_time.isoformat(),),
-                ).fetchone()
-            if not exists:
-                save_session(**record, start_time=start_time, end_time=end_time)
-                saved += 1
-            if late_reason:
-                mark_over_cutoff(late_date or end_time.date().isoformat(), late_reason)
         if kept:
             tmp = PENDING_PATH + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
+            with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
                 f.write("\n".join(kept) + "\n")
             os.replace(tmp, PENDING_PATH)
         else:

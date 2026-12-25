@@ -45,6 +45,36 @@ def _window_cmd(window_type: str, *args) -> list[str]:
     ]
 
 
+# Window processes still open.  In the packaged app they share the bundle's
+# identity, so one left behind after Quit could stop the app from reopening.
+_windows: set[subprocess.Popen] = set()
+_windows_lock = threading.Lock()
+_windows_closed = False
+
+
+def _spawn_window(cmd: list[str], **kwargs) -> subprocess.Popen | None:
+    """Start and track a window process, or return None if the app is quitting."""
+    with _windows_lock:
+        if _windows_closed:
+            return None
+        _windows.difference_update([p for p in _windows if p.poll() is not None])
+        proc = subprocess.Popen(cmd, **kwargs)
+        _windows.add(proc)
+        return proc
+
+
+def _close_windows() -> None:
+    """Close every open window and refuse new ones.  Called when quitting."""
+    global _windows_closed
+    with _windows_lock:
+        _windows_closed = True
+        for proc in _windows:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
 def _run_window(
     window_type: str, *args, timeout: float | None = 600
 ) -> dict | int | None:
@@ -60,15 +90,25 @@ def _run_window(
     """
     cmd = _window_cmd(window_type, *args)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if proc.returncode != 0:
+        proc = _spawn_window(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        if proc is None:
+            return None
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+        if proc.returncode != 0 and not _windows_closed:
             _log.error(
                 "Window %r exited with code %s: %s",
                 window_type,
                 proc.returncode,
-                proc.stderr.strip(),
+                stderr.strip(),
             )
-        for line in reversed(proc.stdout.splitlines()):
+        for line in reversed(stdout.splitlines()):
             if line.startswith(_RESULT_PREFIX):
                 return json.loads(line[len(_RESULT_PREFIX):])
         return None
@@ -81,7 +121,7 @@ def _launch_window(window_type: str, *args) -> None:
     """Open a window in a subprocess without waiting (fire-and-forget)."""
     cmd = _window_cmd(window_type, *args)
     try:
-        subprocess.Popen(cmd)
+        _spawn_window(cmd)
     except Exception:
         _log.exception("Failed launching window %r", window_type)
 
@@ -187,11 +227,22 @@ class PomodoroApp(rumps.App):
         self._tick = rumps.Timer(self._on_tick, 0.5)
         self._tick.start()
 
-        db.init_db()
+        self._db_ready: bool = False
+        try:
+            self._ensure_db()
+        except Exception:
+            # Keep the timer usable; saving a session tries again.
+            _log.exception("Failed to initialise the database")
         self._flush_pending_sessions()
         self._setup_screen_lock_detection()
         self._setup_app_blocker_observers()
         self._install_shutdown_guard()
+
+    def _ensure_db(self) -> None:
+        """Create or migrate the database if that has not succeeded yet."""
+        if not self._db_ready:
+            db.init_db()
+            self._db_ready = True
 
     # ── Internal timer ────────────────────────────────────────────────────────
 
@@ -352,6 +403,7 @@ class PomodoroApp(rumps.App):
             "term": result.get("term"),
         }
         try:
+            self._ensure_db()
             db.save_session(**session, start_time=session_start, end_time=saved_at)
         except Exception:
             _log.exception("Failed to save session")
@@ -613,6 +665,7 @@ class PomodoroApp(rumps.App):
                     except Exception:
                         pass
                     return 0   # NSTerminateCancel
+                _close_windows()
                 return 1       # NSTerminateNow
 
             objc.classAddMethod(
@@ -629,6 +682,7 @@ class PomodoroApp(rumps.App):
 
     def _quit_app(self, sender: rumps.MenuItem) -> None:
         self._allow_quit = True
+        _close_windows()
         rumps.quit_application(sender)
 
     # ── App blocker ───────────────────────────────────────────────────────────
@@ -677,12 +731,15 @@ class PomodoroApp(rumps.App):
                 name = app.localizedName()
                 if name in blocked:
                     try:
-                        subprocess.run(
+                        proc = subprocess.run(
                             ["osascript", "-e", f'tell application "{name}" to quit'],
-                            timeout=5, check=False,
+                            timeout=5, check=False, capture_output=True, text=True,
                         )
+                        if proc.returncode != 0:
+                            _log.warning("Could not quit %s: %s", name,
+                                         proc.stderr.strip())
                     except Exception:
-                        pass
+                        _log.exception("Could not quit %s", name)
         except Exception:
             pass
 

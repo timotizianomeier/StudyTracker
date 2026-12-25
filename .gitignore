@@ -24,6 +24,7 @@ dist/
 build/
 *.egg-info/
 *.spec
+!packaging/StudyTracker.spec
 
 # PyInstaller / py2app output
 *.app/
