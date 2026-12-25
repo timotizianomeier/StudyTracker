@@ -23,7 +23,10 @@ if __name__ == "__main__" and len(sys.argv) >= 2 and sys.argv[1] == "--window":
 import rumps
 
 import app_log
+import config
 import db
+import updater
+import version
 
 _log = app_log.get_logger("main")
 
@@ -75,8 +78,13 @@ def _close_windows() -> None:
                 pass
 
 
+class WindowError(Exception):
+    """A window process failed, as opposed to being cancelled by the user."""
+
+
 def _run_window(
-    window_type: str, *args, timeout: float | None = 600
+    window_type: str, *args, timeout: float | None = 600,
+    raise_on_error: bool = False,
 ) -> dict | int | None:
     """
     Open a window in a subprocess and block until it closes.
@@ -87,6 +95,9 @@ def _run_window(
     unsaved user data (e.g. the session scoring form), which must never be
     killed just because the user stepped away; hitting the timeout kills the
     window and returns None, indistinguishable from the user cancelling it.
+
+    With ``raise_on_error=True`` a crashed window raises WindowError.  Windows
+    closed because the app is quitting still return None.
     """
     cmd = _window_cmd(window_type, *args)
     try:
@@ -111,10 +122,13 @@ def _run_window(
         for line in reversed(stdout.splitlines()):
             if line.startswith(_RESULT_PREFIX):
                 return json.loads(line[len(_RESULT_PREFIX):])
-        return None
+        failed = proc.returncode != 0 and not _windows_closed
     except Exception:
         _log.exception("Failed running window %r", window_type)
-        return None
+        failed = True
+    if failed and raise_on_error:
+        raise WindowError(window_type)
+    return None
 
 
 def _launch_window(window_type: str, *args) -> None:
@@ -154,6 +168,12 @@ class PomodoroApp(rumps.App):
         self._app_warning_showing: bool = False
         self._app_blocker_observers: list = []
         self._allow_quit: bool = False   # set by the Quit menu item
+        # Finished sessions still being scored or saved; the main thread adds,
+        # the form's thread removes.
+        self._open_session_forms: set[object] = set()
+        # (new bundle, installed bundle) of a verified update waiting to install.
+        self._ready_update: tuple[str, str] | None = None
+        self._update_check_running: bool = False
 
         # Screen-lock state
         self._lock_time: datetime | None = None
@@ -181,6 +201,7 @@ class PomodoroApp(rumps.App):
         self._distract_item      = rumps.MenuItem("💭  Record Distraction")
         self._hist_item     = rumps.MenuItem("📋  View History",       callback=self._view_history)
         self._insights_item = rumps.MenuItem("🔍  Insights (Beta)",   callback=self._view_insights)
+        self._update_item   = rumps.MenuItem("🔄  Check for Updates…",  callback=self._check_updates_manual)
         self._quit_item     = rumps.MenuItem("Quit",                   callback=self._quit_app)
 
         self._meditate_item = rumps.MenuItem("🧘  Meditate")
@@ -221,6 +242,7 @@ class PomodoroApp(rumps.App):
             None,
             self._config_item,
             None,
+            self._update_item,
             self._quit_item,
         ]
 
@@ -237,6 +259,10 @@ class PomodoroApp(rumps.App):
         self._setup_screen_lock_detection()
         self._setup_app_blocker_observers()
         self._install_shutdown_guard()
+        threading.Thread(target=updater.clean_leftovers, daemon=True).start()
+        # Fires once right after launch, then hourly.
+        self._update_timer = rumps.Timer(self._on_update_timer, 60 * 60)
+        self._update_timer.start()
 
     def _ensure_db(self) -> None:
         """Create or migrate the database if that has not succeeded yet."""
@@ -268,6 +294,9 @@ class PomodoroApp(rumps.App):
 
     def _on_tick(self, _: rumps.Timer) -> None:
         """Main-thread poll: refresh title and handle session start/completion."""
+        if self._ready_update is not None and not self._is_busy():
+            self._install_ready_update()
+            return
         # Handle unlock-dialog result (answered after screen-lock)
         if not self._unlock_result_queue.empty():
             item = self._unlock_result_queue.get_nowait()
@@ -287,11 +316,7 @@ class PomodoroApp(rumps.App):
                     self._set_running(False)
                     session_start = self._session_start_time
                     distractions_copy = list(self._distractions)
-                    threading.Thread(
-                        target=self._run_session_form,
-                        args=(finished_dur, session_start, distractions_copy),
-                        daemon=True,
-                    ).start()
+                    self._open_session_form(finished_dur, session_start, distractions_copy)
                 # else: timer still running — it kept counting, just continue
             else:
                 # User was on a break — restore timer to the moment they left
@@ -361,13 +386,24 @@ class PomodoroApp(rumps.App):
                 # stays free (session is over so there's nothing else to tick).
                 session_start = self._session_start_time
                 distractions_copy = list(self._distractions)
-                threading.Thread(
-                    target=self._run_session_form,
-                    args=(duration, session_start, distractions_copy),
-                    daemon=True,
-                ).start()
+                self._open_session_form(duration, session_start, distractions_copy)
 
     # ── Session logging ─────────────────────────────────────────────────────────
+
+    def _open_session_form(
+        self, duration: int, session_start, distractions: list[str]
+    ) -> None:
+        """Run the session form on its own thread.  Call on the main thread."""
+        token = object()
+        self._open_session_forms.add(token)
+
+        def _run() -> None:
+            try:
+                self._run_session_form(duration, session_start, distractions)
+            finally:
+                self._open_session_forms.discard(token)
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _run_session_form(self, duration: int, session_start, distractions: list[str]) -> None:
         """Show the post-session form and persist the result.
@@ -384,12 +420,28 @@ class PomodoroApp(rumps.App):
         except Exception:
             late_cutoff = None
 
+        try:
+            self._ensure_db()
+        except Exception:
+            _log.exception("Database unavailable before the session form")
+
         # No timeout: the finished session's data lives only in this window
         # until saved, so it must stay open however long scoring takes.
-        result = _run_window(
-            "session_form", duration, json.dumps(distractions), late_cutoff or "",
-            timeout=None,
-        )
+        try:
+            result = _run_window(
+                "session_form", duration, json.dumps(distractions), late_cutoff or "",
+                timeout=None, raise_on_error=True,
+            )
+        except WindowError:
+            # Keep the session itself, without a rating, rather than losing it.
+            result = {
+                "focus": None,
+                "distracted": bool(distractions),
+                "reason": "\n".join(distractions) or None,
+            }
+            self._notify_info(
+                "Session form failed", "Your session is logged without a focus rating."
+            )
         if not result:
             return
         late_reason = result.get("late_reason") if late_cutoff else None
@@ -628,11 +680,7 @@ class PomodoroApp(rumps.App):
             elapsed_minutes = max(1, round(elapsed_seconds / 60))
             session_start = self._session_start_time
             distractions_copy = list(self._distractions)
-            threading.Thread(
-                target=self._run_session_form,
-                args=(elapsed_minutes, session_start, distractions_copy),
-                daemon=True,
-            ).start()
+            self._open_session_form(elapsed_minutes, session_start, distractions_copy)
 
     # ── Shutdown guard ────────────────────────────────────────────────────────
 
@@ -680,8 +728,150 @@ class PomodoroApp(rumps.App):
         except Exception:
             pass  # PyObjC unavailable; shutdown guard disabled
 
+    # ── Updates ───────────────────────────────────────────────────────────────
+
+    def _is_busy(self) -> bool:
+        """True while quitting could lose a session.  Call on the main thread."""
+        if (self.is_running
+                or self._defer_until_unlock
+                or self._open_session_forms
+                or not self._start_queue.empty()
+                or not self._done_queue.empty()
+                or (self._timer_thread is not None and self._timer_thread.is_alive())):
+            return True
+        with _windows_lock:
+            return any(p.poll() is None for p in _windows)
+
+    def _on_update_timer(self, _: rumps.Timer) -> None:
+        """Hourly (and at launch): start the daily check if it is due."""
+        try:
+            if updater.should_auto_check() and not self._is_busy():
+                threading.Thread(
+                    target=self._run_update_check, args=(False,), daemon=True
+                ).start()
+        except Exception:
+            _log.exception("Could not start the update check")
+
+    def _check_updates_manual(self, _: rumps.MenuItem) -> None:
+        threading.Thread(
+            target=self._run_update_check, args=(True,), daemon=True
+        ).start()
+
+    def _run_update_check(self, manual: bool) -> None:
+        if self._update_check_running:
+            return
+        self._update_check_running = True
+        try:
+            if self._ready_update is not None:
+                if manual:
+                    _run_window(
+                        "info_dialog",
+                        "Update Ready",
+                        "The update is downloaded. It installs once your session is "
+                        "finished and all StudyTracker windows are closed.",
+                    )
+                return
+            try:
+                info = updater.check_for_update()
+            except Exception as exc:
+                _log.warning("Update check failed: %r", exc)
+                if manual:
+                    _run_window(
+                        "info_dialog",
+                        "Check for Updates",
+                        "Could not check for updates right now. "
+                        "Please check your internet connection or try again later.",
+                    )
+                return
+            try:
+                config.set_last_update_check(time.time())
+            except OSError:
+                _log.exception("Could not store the update check time")
+
+            if info is None:
+                if manual:
+                    _run_window(
+                        "info_dialog",
+                        "StudyTracker is Up to Date",
+                        f"You're running the latest version (v{version.APP_VERSION}).",
+                    )
+                return
+
+            can_install = (
+                updater.can_auto_install()
+                and bool(info.get("asset_url"))
+                and bool(info.get("signature_url"))
+            )
+            payload = {
+                "current_version": version.APP_VERSION,
+                "new_version": info["version"],
+                "notes": info["notes"],
+                "can_auto_install": can_install,
+            }
+            choice = _run_window("update_dialog", json.dumps(payload), timeout=None)
+            action = choice.get("action") if choice else None
+            if action == "install":
+                self._download_update(info)
+            elif action == "open":
+                subprocess.Popen(["open", info["html_url"]])
+        finally:
+            self._update_check_running = False
+
+    def _download_update(self, info: dict) -> None:
+        """Download and verify an update, then leave it for _on_tick to install."""
+        self._notify_info(
+            "Downloading update…",
+            "StudyTracker restarts when it is ready and no session or window is open.",
+        )
+        try:
+            target_app = updater.current_app_bundle()
+            if not target_app:
+                raise RuntimeError("Could not locate running app bundle")
+            new_app = updater.download_and_prepare(
+                info["asset_url"], info["signature_url"], info["version"]
+            )
+        except Exception:
+            _log.exception("Failed to download update")
+            _run_window(
+                "info_dialog",
+                "Update Failed",
+                "Could not install the update automatically. "
+                "Opening the download page instead.",
+            )
+            subprocess.Popen(["open", info["html_url"]])
+            return
+        self._ready_update = (new_app, target_app)
+
+    def _install_ready_update(self) -> None:
+        """Hand a downloaded update to the helper and quit.  Main thread only."""
+        new_app, target_app = self._ready_update
+        self._ready_update = None
+        try:
+            updater.launch_replace_and_relaunch(new_app, target_app, os.getpid())
+        except Exception:
+            _log.exception("Failed to start the update helper")
+            updater.discard_prepared(new_app)
+            self._notify_info(
+                "Update failed", "See Configuration → Open Log File for details."
+            )
+            return
+        self._quit_app(None)
+
+    @staticmethod
+    def _notify_info(subtitle: str, message: str) -> None:
+        try:
+            rumps.notification(
+                title="🍅 Pomodoro Tracker", subtitle=subtitle, message=message,
+                sound=False,
+            )
+        except Exception:
+            pass
+
     def _quit_app(self, sender: rumps.MenuItem) -> None:
         self._allow_quit = True
+        if self._ready_update is not None:
+            updater.discard_prepared(self._ready_update[0])
+            self._ready_update = None
         _close_windows()
         rumps.quit_application(sender)
 
@@ -728,12 +918,16 @@ class PomodoroApp(rumps.App):
                 return
             blocked = set(_cfg.get_blocked_apps())
             for app in NSWorkspace.sharedWorkspace().runningApplications():
+                if not self.is_running:
+                    return
                 name = app.localizedName()
                 if name in blocked:
                     try:
+                        # Long enough to answer the Automation prompt, which
+                        # macOS shows again after each update.
                         proc = subprocess.run(
                             ["osascript", "-e", f'tell application "{name}" to quit'],
-                            timeout=5, check=False, capture_output=True, text=True,
+                            timeout=60, check=False, capture_output=True, text=True,
                         )
                         if proc.returncode != 0:
                             _log.warning("Could not quit %s: %s", name,

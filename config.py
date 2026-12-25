@@ -2,8 +2,11 @@
 
 import json
 import os
+import tempfile
 
 CONFIG_PATH = os.path.expanduser("~/.pomodoro_tracker_config.json")
+# Kept apart from the settings so the background check never rewrites them.
+UPDATE_CHECK_PATH = os.path.expanduser("~/.pomodoro_tracker_update_check")
 
 # Daily schedule goals: start work before START_BY, wrap up by END_BY.
 DEFAULT_START_BY = "09:00"
@@ -24,16 +27,32 @@ DEFAULT_BLOCKED_APPS = [
 
 
 def _load() -> dict:
+    """Return the saved settings, or {} if the file is missing or unusable."""
     try:
-        with open(CONFIG_PATH) as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_atomic(path: str, text: str) -> None:
+    """Replace ``path`` in one step, so readers never see a partial file."""
+    path = os.path.realpath(path)
+    fd, tmp = tempfile.mkstemp(
+        prefix=os.path.basename(path) + ".", dir=os.path.dirname(path)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def _save(data: dict) -> None:
-    with open(CONFIG_PATH, "w") as f:
-        json.dump(data, f, indent=2)
+    _write_atomic(CONFIG_PATH, json.dumps(data, indent=2))
 
 
 def get_blocked_apps() -> list[str]:
@@ -77,3 +96,16 @@ def save_schedule_goals(start_by: str, end_by: str) -> None:
     data["start_by"] = _valid_hhmm(start_by, DEFAULT_START_BY)
     data["end_by"]   = _valid_hhmm(end_by, DEFAULT_END_BY)
     _save(data)
+
+
+def get_last_update_check() -> float:
+    """Return Unix timestamp of the last update check, or 0.0 if never checked."""
+    try:
+        with open(UPDATE_CHECK_PATH, encoding="utf-8") as f:
+            return float(f.read())
+    except (OSError, ValueError):
+        return 0.0
+
+
+def set_last_update_check(ts: float) -> None:
+    _write_atomic(UPDATE_CHECK_PATH, f"{ts}\n")

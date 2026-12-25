@@ -1,53 +1,27 @@
 # 🍅 Pomodoro Tracker
 
-A lightweight macOS menu bar app for tracking focused study and work sessions. Built with Python, it lives quietly in your menu bar, runs timed Pomodoro sessions, blocks distracting apps while you work, tracks your daily schedule goals, and prompts you to log how each session went. All data is stored locally in SQLite — no network, no accounts.
+A lightweight macOS menu bar app for tracking focused study and work sessions. It lives quietly in your menu bar, runs timed Pomodoro sessions, blocks distracting apps while you work, tracks your daily schedule goals, and prompts you to log how each session went. All data is stored locally in SQLite, with no accounts; the only network use is checking GitHub for updates.
 
 ---
 
-## ⚡ Quick Start (macOS)
+## ⬇️ Download & Install (No Terminal Needed)
 
-Open **Terminal** and copy-paste the following commands:
+1. Download the latest `.dmg` from [GitHub Releases](https://github.com/timotizianomeier/StudyTracker/releases/latest):
+   - **`StudyTracker-…-arm64.dmg`** for Apple Silicon Macs (M1 / M2 / M3 / M4, late 2020 and newer)
+   - **`StudyTracker-…-x86_64.dmg`** for older Intel Macs
+2. Open the downloaded `.dmg` and drag **StudyTracker** into your **Applications** folder.
+3. Open **StudyTracker** from **Applications** (or Spotlight). You'll see a **`🍅`** icon in the **top-right menu bar** (there is no Dock icon by design).
 
-```bash
-# 1. Clone the repository
-git clone https://github.com/timotizianomeier/StudyTracker.git
-cd StudyTracker
+> **First launch note (one-time only):** Because the app is not signed with a paid Apple Developer account, macOS may show *"Apple could not verify StudyTracker"*.
+> Click **Done**, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
 
-# 2. Verify your Python has tkinter (used for popup windows)
-python3 -c "import tkinter"
-```
+### Updates
 
-> **If step 2 prints `No module named '_tkinter'`:**
-> - **Using Homebrew Python?** Run: `brew install python-tk`
-> - **Otherwise:** Install Python from [python.org/downloads/macos](https://www.python.org/downloads/macos/) (includes `tkinter` out of the box).
+StudyTracker checks for new versions once a day, but not during a session. You can also check anytime via **`🔄 Check for Updates…`** in the `🍅` menu bar menu.
 
-Then create the virtual environment, install dependencies, and launch the app:
+If the release is signed for one-click updates, StudyTracker downloads it, waits until no session is running and its windows are closed, then restarts. Otherwise it opens the download page.
 
-```bash
-# 3. Create & activate a virtual environment, install dependencies, and run
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python3 main.py
-```
-
-Look at the **top-right menu bar** of your screen — you'll see a **`🍅`** icon! (The app has no Dock icon by design.)
-
-### Starting it next time
-
-Whenever you want to launch the app again from a new terminal:
-
-```bash
-cd /path/to/StudyTracker
-source .venv/bin/activate
-python3 main.py
-```
-
-Or run it **in the background** so you can close the terminal window:
-
-```bash
-cd /path/to/StudyTracker && ./.venv/bin/python3 main.py >/dev/null 2>&1 &
-```
+> **After an update,** macOS asks again whether StudyTracker may control the apps it blocks, because the app is not signed with a paid Apple Developer account. Click **Allow** for each app.
 
 ---
 
@@ -76,6 +50,7 @@ cd /path/to/StudyTracker && ./.venv/bin/python3 main.py >/dev/null 2>&1 &
 - **Session History (`📋 View History`)** — full log table, filterable by term, with summary stats and an interactive daily study chart (clickable topic legend & gap-aware timeline)
 - **Insights (`🔍 Insights (Beta)`)** — distraction analytics & focus-vs-start-time charts
 - **Guided meditations (`🧘 Meditate`)** — **Breathing Exercise (1 min)** and **5-4-3-2-1 Grounding** available any time from the menu bar
+- **Resilient local saving & logging** — if the database is temporarily locked, finished sessions are queued to `~/.pomodoro_tracker_pending.jsonl` and replayed automatically on next launch or save; diagnostics are written to `~/Library/Logs/StudyTracker/app.log`
 
 ---
 
@@ -96,8 +71,9 @@ cd /path/to/StudyTracker && ./.venv/bin/python3 main.py >/dev/null 2>&1 &
 | `📋 View History` | Opens session history, statistics, and daily topic chart |
 | `🔍 Insights (Beta)` | Opens distraction & focus analytics |
 | `🧘 Meditate ▶` | `💨 Breathing Exercise (1 min)` and `🌿 5-4-3-2-1 Grounding` |
-| `⚙ Configuration ▶` | `⏱ Session Duration…`, `🚫 App Blocker…`, and `🎯 Schedule Goals…` |
-| `Quit` | Exits the menu bar app |
+| `⚙ Configuration ▶` | `⏱ Session Duration…`, `🚫 App Blocker…`, `🎯 Schedule Goals…`, and `📄 Open Log File` |
+| `🔄 Check for Updates…` | Checks GitHub Releases and installs signed updates in one click |
+| `Quit` | Exits the menu bar app and closes any open StudyTracker windows |
 
 ---
 
@@ -111,42 +87,66 @@ The app blocker keeps distracting apps off your screen during focus sessions.
 - **Mid-session**: if a blocked app is launched or brought to the front, a warning dialog appears and closes it.
 - **Customize**: Click `⚙ Configuration → 🚫 App Blocker…` to enable/disable blocking or edit the app list. Use the exact app name shown in the Dock / Activity Monitor.
 
-> **macOS Automation Permission:** The first time the app blocker quits an app, macOS will ask: *"Python wants to control [App]."* Click **Allow**. You can manage this anytime in **System Settings → Privacy & Security → Automation**.
+> **macOS Automation Permission:** The first time the app blocker quits an app, macOS will ask: *"StudyTracker wants to control [App]."* Click **Allow**. You can manage this anytime in **System Settings → Privacy & Security → Automation**.
 
 ---
 
 ## 🛠 Troubleshooting
 
-### 1. `ModuleNotFoundError: No module named '_tkinter'`
-Your Python installation doesn't have the Tk GUI library installed.
-- If you use **Homebrew**:
-  ```bash
-  brew install python-tk
-  ```
-  Then recreate the virtual environment (`rm -rf .venv && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`).
-- Or install the official macOS Python from [python.org/downloads/macos](https://www.python.org/downloads/macos/), which bundles `tkinter`.
+- **The `🍅` icon doesn't appear**: Look in the **top-right menu bar** (not the Dock). On MacBooks with a notch, macOS may hide icons if the bar is full — try hiding a few unused menu bar items.
+- **A session didn't appear / something looks wrong**: Open `⚙ Configuration → 📄 Open Log File` (opens `~/Library/Logs/StudyTracker/app.log`). Any temporarily failed writes are queued in `~/.pomodoro_tracker_pending.jsonl` and retried automatically.
+- **Notifications don't appear**: Open **System Settings → Notifications** and allow notifications for **StudyTracker** (the completion chime still plays via `afplay` even if banners are disabled).
+- **My Mac won't shut down / restart**: A running session blocks shutdown, restart, and logout by design. Stop the session or click **`Quit`** in the `🍅` menu first.
 
-### 2. `ModuleNotFoundError: No module named 'rumps'`
-Your virtual environment isn't activated, or dependencies aren't installed yet:
+---
+
+## 🚢 Shipping a New Release (Maintainer)
+
+1. Bump `APP_VERSION` in `version.py` (for example, `"1.1.0"`).
+2. Commit your changes and push to `main`.
+3. Tag and push the matching version tag:
+   ```bash
+   git tag v1.1.0
+   git push origin v1.1.0
+   ```
+4. GitHub Actions builds the **`arm64`** and **`x86_64`** `.dmg` installers and updater `.zip` archives and attaches them to a **draft** release. When it has finished, sign and publish it from your Mac (needs `gh`):
+   ```bash
+   packaging/sign_release.sh v1.1.0
+   ```
+
+Users are offered the update on their next daily check or via **`🔄 Check for Updates…`**.
+
+### One-time update signing setup
+
+One-click updates stay off until `UPDATE_PUBLIC_KEY` in `version.py` is set. Create the key once:
+
 ```bash
+(umask 077 && /usr/bin/openssl genrsa -out ~/.studytracker_update_key.pem 3072)
+/usr/bin/openssl rsa -in ~/.studytracker_update_key.pem -pubout
+```
+
+Paste the printed public key into `version.py` as a triple-quoted string and commit it. Keep the private key off GitHub and back it up: without it, installed copies cannot verify new updates and users have to download them by hand.
+
+---
+
+## 💻 Running from Source (Developers)
+
+```bash
+git clone https://github.com/timotizianomeier/StudyTracker.git
+cd StudyTracker
+python3 -c "import tkinter"   # Homebrew users: brew install python-tk if missing
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python3 main.py
 ```
 
-### 3. The `🍅` icon doesn't appear
-- Look at the **top-right menu bar** (not the Dock).
-- On MacBooks with a camera notch, if you have many menu bar icons, macOS may hide new icons behind the notch — try quitting or hiding a few menu bar extras.
+To build the `.app`, `.zip`, and `.dmg` locally for your machine's architecture:
 
-### 4. Multiple `🍅` icons in the menu bar
-More than one instance is running. Stop all instances and start a single one:
 ```bash
-pkill -f "main.py"
-python3 main.py
+.venv/bin/pip install -r packaging/requirements-build.txt
+./packaging/build_dmg.sh
 ```
-
-### 5. Notifications don't appear
-Open **System Settings → Notifications** and allow notifications for **Python** (the completion chime still plays via `afplay` even if banner notifications are disabled).
 
 ---
 
@@ -154,19 +154,26 @@ Open **System Settings → Notifications** and allow notifications for **Python*
 
 ```text
 StudyTracker/
-├── main.py            # rumps menu bar app, timer loop, screen-lock & app-blocker observers
-├── forms.py           # All tkinter windows, dialogs, and charts
-├── schedule_goals.py  # Daily start/cutoff schedule-goal evaluation logic
-├── db.py              # SQLite persistence & analytics queries
-├── config.py          # JSON config persistence (app blocker & schedule goals)
-├── window_runner.py   # Subprocess launcher for tkinter windows
-├── alembic/           # Optional database migrations
-├── requirements.txt   # Python dependencies
+├── main.py             # rumps menu bar app, timer loop, --window dispatch, app blocker
+├── forms.py            # All tkinter windows, dialogs, and charts
+├── window_runner.py    # Subprocess dispatcher for tkinter windows
+├── schedule_goals.py   # Daily start/cutoff schedule-goal evaluation logic
+├── db.py               # SQLite persistence, auto-migrations, pending-write queue
+├── config.py           # JSON config persistence (app blocker, schedule goals, update check)
+├── updater.py          # GitHub Releases update checker and self-installer
+├── app_log.py          # Rotating file logger (~/Library/Logs/StudyTracker/app.log)
+├── version.py          # App name, version, bundle ID, and GitHub repo metadata
+├── assets/             # App icon (StudyTracker.icns)
+├── packaging/          # PyInstaller spec, entitlements, DMG build and release signing scripts
+├── .github/workflows/  # Automated arm64 + x86_64 release workflow
+├── alembic/            # Optional database migrations
+├── requirements.txt    # Runtime dependencies
 └── README.md
 ```
 
-All data stays on your Mac:
-- **Database**: `~/.pomodoro_tracker.db` (created automatically on first launch)
-- **Settings**: `~/.pomodoro_tracker_config.json` (blocked apps & schedule goals)
-
-To stop the app at any time, click **`Quit`** in the `🍅` menu or run `pkill -f "main.py"`.
+All user data stays locally on your Mac:
+- **Database**: `~/.pomodoro_tracker.db` (created and migrated automatically on launch)
+- **Settings**: `~/.pomodoro_tracker_config.json` (blocked apps, schedule goals)
+- **Last update check**: `~/.pomodoro_tracker_update_check`
+- **Pending session queue**: `~/.pomodoro_tracker_pending.jsonl` (only used if a DB write temporarily fails)
+- **Logs**: `~/Library/Logs/StudyTracker/app.log`

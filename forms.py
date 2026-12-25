@@ -571,8 +571,26 @@ def show_session_form(
         frame, text="⚠  Please enter a term before saving.", foreground="red", font=("", FS_SM)
     )
 
-    existing_terms = db.get_all_terms()
-    last_term      = db.get_last_term()
+    db_failed = [False]
+
+    def _read_db(read, default):
+        """Return read(), or ``default`` if the DB is unavailable.
+
+        The form must open regardless, or the finished session is lost.  After
+        one failure the DB is not tried again, as each try can wait 10 seconds.
+        """
+        if db_failed[0]:
+            return default
+        try:
+            return read()
+        except Exception:
+            import app_log
+            app_log.get_logger("forms").exception("Session form could not read the DB")
+            db_failed[0] = True
+            return default
+
+    existing_terms = _read_db(db.get_all_terms, [])
+    last_term      = _read_db(db.get_last_term, None)
     term_var       = tk.StringVar(value=last_term or "")
     term_chip_btns: dict[str, tk.Button] = {}
 
@@ -631,7 +649,7 @@ def show_session_form(
     focus_frame = ttk.Frame(frame)
     focus_frame.pack(fill=tk.X, pady=(0, 4))
 
-    _avg = db.get_last_day_avg_focus()
+    _avg = _read_db(db.get_last_day_avg_focus, None)
     default_focus = float(max(1, min(10, round(_avg))) if _avg else 7)
 
     focus_var = tk.DoubleVar(value=default_focus)
@@ -694,7 +712,9 @@ def show_session_form(
             child.destroy()
         chip_btns.clear()
 
-        existing_topics = db.get_all_topics(term=cur_term) if cur_term else []
+        existing_topics = (
+            _read_db(lambda: db.get_all_topics(term=cur_term), []) if cur_term else []
+        )
 
         if existing_topics:
             chips_outer = ttk.Frame(topic_chips_holder)
@@ -2665,3 +2685,93 @@ def show_schedule_settings() -> dict | None:
     root.mainloop()
     root.destroy()
     return result[0]
+
+
+# ─── Updates & info dialogs ───────────────────────────────────────────────────
+
+def show_update_dialog(
+    current_version: str,
+    new_version: str,
+    notes: str,
+    can_auto_install: bool,
+) -> dict | None:
+    """Modal dialog announcing a newer StudyTracker release.
+
+    Returns ``{"action": "install"}``, ``{"action": "open"}``, or ``None``.
+    """
+    result: list[dict | None] = [None]
+
+    root = tk.Tk()
+    root.withdraw()
+    root.title("Update Available")
+    root.resizable(False, False)
+    _theme(root)
+
+    frame = ttk.Frame(root, padding=24)
+    frame.pack(fill=tk.BOTH, expand=True)
+
+    ttk.Label(
+        frame, text=f"🍅  StudyTracker {new_version} is available",
+        font=("", FS_MD, "bold"),
+    ).pack(anchor=tk.W)
+    ttk.Label(
+        frame, text=f"You're currently running version {current_version}.",
+        font=("", FS_SM), foreground=C_MUTED,
+    ).pack(anchor=tk.W, pady=(4, 12))
+
+    ttk.Label(frame, text="WHAT'S NEW", font=("", FS_XS, "bold"), foreground=C_MUTED).pack(
+        anchor=tk.W, pady=(0, 4)
+    )
+    notes_frame = ttk.Frame(frame)
+    notes_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 16))
+    vsb = ttk.Scrollbar(notes_frame, orient="vertical")
+    notes_box = tk.Text(
+        notes_frame, width=52, height=8, wrap=tk.WORD,
+        font=("", FS_SM), relief="solid", borderwidth=1,
+        padx=8, pady=6, yscrollcommand=vsb.set,
+    )
+    vsb.config(command=notes_box.yview)
+    vsb.pack(side=tk.RIGHT, fill=tk.Y)
+    notes_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    notes_box.insert("1.0", notes.strip() or "Bug fixes and improvements.")
+    notes_box.config(state=tk.DISABLED)
+
+    ttk.Label(
+        frame,
+        text="After updating, macOS asks again whether StudyTracker may control "
+             "the apps it blocks. Click Allow.",
+        font=("", FS_SM), foreground=C_MUTED, wraplength=420, justify="left",
+    ).pack(anchor=tk.W, pady=(0, 16))
+
+    action_key = "install" if can_auto_install else "open"
+    action_label = "Download & Install" if can_auto_install else "Open Download Page"
+
+    def _proceed() -> None:
+        result[0] = {"action": action_key}
+        root.quit()
+
+    def _later() -> None:
+        root.quit()
+
+    btn_frame = ttk.Frame(frame)
+    btn_frame.pack(fill=tk.X)
+    ttk.Button(btn_frame, text="Later", command=_later).pack(side=tk.LEFT)
+    ttk.Button(btn_frame, text=action_label, command=_proceed).pack(side=tk.RIGHT)
+
+    root.protocol("WM_DELETE_WINDOW", _later)
+    root.bind("<Escape>", lambda _: _later())
+
+    _bring_to_front(root)
+    root.mainloop()
+    root.destroy()
+    return result[0]
+
+
+def show_info_dialog(title: str, message: str) -> None:
+    """Display a simple foreground informational alert."""
+    root = tk.Tk()
+    root.withdraw()
+    _theme(root)
+    _activate_app()
+    messagebox.showinfo(title, message, parent=root)
+    root.destroy()

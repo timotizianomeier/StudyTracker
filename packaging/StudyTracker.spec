@@ -19,6 +19,7 @@ a = Analysis(
         "schedule_goals",
         "app_log",
         "version",
+        "updater",
         "rumps",
         "AppKit",
         "Foundation",

@@ -123,6 +123,24 @@ def run_from_args(argv: list[str]) -> None:
             started_at = argv[2] if len(argv) > 2 else ""
             from forms import show_late_start_form
             _emit_result(show_late_start_form(start_by, started_at))
+
+        elif window == "update_dialog":
+            payload = json.loads(argv[1]) if len(argv) > 1 else {}
+            from forms import show_update_dialog
+            _emit_result(
+                show_update_dialog(
+                    current_version=payload.get("current_version", ""),
+                    new_version=payload.get("new_version", ""),
+                    notes=payload.get("notes", ""),
+                    can_auto_install=bool(payload.get("can_auto_install")),
+                )
+            )
+
+        elif window == "info_dialog":
+            title = argv[1] if len(argv) > 1 else "StudyTracker"
+            message = argv[2] if len(argv) > 2 else ""
+            from forms import show_info_dialog
+            show_info_dialog(title, message)
     except Exception:
         import app_log
         app_log.get_logger("window_runner").exception("Window %r failed", window)
